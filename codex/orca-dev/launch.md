@@ -8,7 +8,7 @@ One command per worker, after `orca_dev.py brief` printed the `task_id`:
 
 `python3 <skill>/scripts/orca_dev.py spawn --agent <agy|codex|claude|kimi|zcode> --model <m> [--effort <e>] --title <slug>/<role>-<phase> --task <task_id> [--env KEY=VALUE ...]`
 
-It runs `orca terminal create --worktree active --title <t> --command <argv> --json` → `orca terminal wait --terminal <h> --for tui-idle --timeout-ms 180000 --json` → `orca_dev.py ready <h> <agent> <timeout>` (required: `tui-idle` fires on the shell prompt before the agent draws its TUI) → up to 15 s for `agentIdentity` in `orca terminal show` (without it dispatch fails: `no recognized agent detected`) → screen reads for a late dialog (Codex: every 2 s until 12 s after the `Ask Codex` marker; others: one read; a dialog → dismiss, wait again) → `orca orchestration dispatch --task <task_id> --to <h> --inject --retry-request <uuid> --json` → Codex only: the prompt can stay unsent in the composer (no `Ask Codex`, no `esc to interrupt`); still so 6 s after dispatch → one Enter, `enter_resent: true`. Why Path B for everything: Codex needs `-c features.multi_agent=false` and the bypass flags that `worker-start` cannot pass; fresh Claude via `worker-start` lost the prompt in 3 of 6 starts (smoke 2026-09-26); one recipe for all agents is simpler. The native guide allows this through `references/low-level-topology.md`.
+It runs `orca terminal create --worktree active --title <t> --command <argv> --json` → `orca terminal wait --terminal <h> --for tui-idle --timeout-ms 180000 --json` → `orca_dev.py ready <h> <agent> <timeout>` (required: `tui-idle` fires on the shell prompt before the agent draws its TUI) → up to 15 s for `agentIdentity` in `orca terminal show` (dispatch needs it) → screen reads for a late dialog (Codex: every 2 s until 12 s after the `Ask Codex` marker; others: one read; a dialog → dismiss, wait again) → `orca orchestration dispatch --task <task_id> --to <h> --inject --retry-request <uuid> --json` → Codex only: the prompt can stay unsent in the composer (no `Ask Codex`, no `esc to interrupt`); still so 6 s after dispatch → one Enter, `enter_resent: true`. Why Path B for everything: `worker-start` cannot pass Codex's bypass flags and `-c features.multi_agent=false`, and lost a fresh Claude prompt in 3 of 6 starts (2026-09-26); the native guide allows it (`references/low-level-topology.md`).
 
 Argv built by `spawn` (source of truth; edit together with `AGENTS`/`build_argv` in `scripts/orca_dev.py`):
 
@@ -24,14 +24,14 @@ Argv built by `spawn` (source of truth; edit together with `AGENTS`/`build_argv`
 
 `--env KEY=VALUE` (repeatable; POSIX only, Windows → exit 2) prefixes the argv with `env KEY=VALUE …` for this worker only, e.g. build paths: `--env TMPDIR=<dir> --env CARGO_HOME=<dir>`. No secrets: the command stays visible in the terminal. No proxy variables: the network goes through the system VPN; a DNS or network error on a worker's screen → tell the user.
 
-`spawn` prints one JSON line `{stage, handle, task_id, dispatch_id, request_id, dismissed, enter_resent, agent, screen, error}`:
+`spawn` prints one JSON line `{stage, handle, task_id, dispatch_id, request_id, dismissed, stale_reason, enter_resent, agent, screen, error}`:
 
 | exit | meaning | coordinator action |
 |---|---|---|
 | 0 | dispatched (`stage: done`) | wait with `check --wait` |
 | 1 | agent not ready in time (`handle` set) | close + one more `spawn` (SKILL.md "Failures") |
 | 2 | usage error, or no Orca worktree matched (`selector_not_found`: run from inside the worktree) | fix the command |
-| 3 | `terminal create` failed, nothing delivered | unavailable at once (SKILL.md "Failures") |
+| 3 | `terminal create` failed (no `handle`), or the agent exited at start (`handle`, `screen` set) | unavailable at once; close a set `handle` (SKILL.md "Failures") |
 | 4 | `dispatch` failed or unknown (`handle`, `request_id` set) | not unavailability: keep the terminal and the model, see "Unknown dispatch" |
 | 5 | unknown modal, or ZCode on another model than `--model` (`screen` set) | close, then SKILL.md failures (code 5/6 rule) |
 | 6 | login screen (`agent` set) | close, then SKILL.md failures; not a fix round |
@@ -40,7 +40,7 @@ Path A (`orca orchestration worker-start --task <id> --worktree current --termin
 
 ## Agent start
 
-`ready` polls `orca terminal read --screen --limit 80 --json` every 2 s (stream read when the host cannot render; then only the last 25 lines count) and finishes with one `tui-idle` wait.
+`ready` polls `orca terminal read --screen --limit 80 --json` every 2 s (stream read when the host cannot render; then only the last 25 lines count) and finishes with one `tui-idle` wait. The shell prompt back on the last line in two reads (POSIX: the text before the typed command; Windows: `PS <dir>>`) = the agent exited, e.g. a broken install → exit 3.
 
 | agent | ready marker | busy (wait silently) | login screen (exit 6) | timeout | login command |
 |---|---|---|---|---|---|
@@ -50,20 +50,20 @@ Path A (`orca orchestration worker-start --task <id> --worktree current --termin
 | kimi | `Welcome to Kimi Code` | — | `/login` (not observed) | 90 s | `kimi`, then `/login` |
 | zcode | `Type a prompt` | — | none observed | 90 s | an API key in its provider config |
 
-ZCode never reports `tui-idle`, so its two waits are 5 s and 2 s and the marker decides; a dispatch refused with `no recognized agent detected` is repeated once after 8 s (any agent). It starts on the model of its own provider config (`ZCODE_PERSONAL_PROVIDER_CONFIG_FILE`, an API-key provider: its OAuth login expires within an hour); `spawn` requires `--model` in the status line (`GLM-5.3-Flash zai-api | max`). Set that variable in the user's environment or the `zcode` launcher, never as a command prefix: Orca does not recognise a prefixed command as an agent. Give ZCode a file of its own: it rewrites the file when its model changes, which broke another tool that read the same file (2026-11-24).
+ZCode never reports `tui-idle`, so its two waits are 5 s and 2 s and the marker decides; a dispatch refused with `no recognized agent detected` is repeated once after 8 s (any agent). It starts on the model of its own provider config (`ZCODE_PERSONAL_PROVIDER_CONFIG_FILE`, an API-key provider: OAuth expires within an hour); `spawn` requires `--model` in the status line (`GLM-5.3-Flash zai-api | max`). Set that variable in the user's environment or the `zcode` launcher, never as a command prefix (Orca then sees no agent). Give ZCode a file of its own: it rewrites the file on a model change (2026-11-24).
 
-Known modals (`spawn` dismisses them with `orca terminal send` and lists them in `dismissed`; keys are pinned in the smoke run against real screens):
+Known modals (`spawn` dismisses them with `orca terminal send` and lists them in `dismissed`; keys pinned against real screens):
 
 | id | agent | screen marker / `blockedReason` | keys |
 |---|---|---|---|
 | `codex-update-prompt` | codex | "Update available" / `codex-update-prompt`, `agent-update-prompt` | `2`, then Enter (skip) |
 | `codex-hooks-review-prompt` | codex | "Hooks need review" / `codex-hooks-review-prompt`, `agent-hooks-review-prompt` | `2`, then Enter (trust all) |
-| `codex-trust-folder` | codex | "trust this folder?" / `agent-trust-workspace`, `codex-trust-workspace` | Enter (Trust and continue; 0.163.0, smoke S4/S5) |
-| `claude-trust-folder` | claude | "trust this folder" / `agent-trust-workspace`, `codex-trust-workspace` | Down (`\x1b[B`), then Enter (Yes; default is No, exit: 2.1.301 macOS, 2.1.302 Windows) |
+| `codex-trust-folder` | codex | "trust this folder?" / `agent-trust-workspace`, `codex-trust-workspace` | Enter (Trust and continue; 0.163.0) |
+| `claude-trust-folder` | claude | "trust this folder" / `agent-trust-workspace`, `codex-trust-workspace` | Down (`\x1b[B`), then Enter (Yes; the default No exits; 2.1.301/2.1.302) |
 | `agy-trust-folder` | agy | "trust this folder" / `agent-trust-workspace`, `codex-trust-workspace` | Enter (yes) |
 | `kimi-trust-folder` | kimi | "Trust this folder?" / `agent-trust-workspace`, `codex-trust-workspace` | Enter (Trust and continue; 2.7.2 Windows) |
 
-Any other `blockedReason`, a refused `terminal send`, or a modal still on screen after 3 dismissals (each followed by a `tui-idle` wait of up to 10 s) → exit 5. `install.py --repo` prevents the three trust dialogs; without it Codex shows `Ask Codex` about 8 s before its trust dialog, which is why `spawn` holds a Codex dispatch for those 12 s.
+Any other `blockedReason`, a refused `terminal send`, or a modal still on screen after 3 dismissals (each followed by a `tui-idle` wait of up to 10 s) → exit 5. A known `blockedReason` is stale when the rendered screen shows the ready marker and none of that dialog's text (Orca reads it in the stream tail, which keeps a dialog the TUI redrew away; agy, 2026-12-01) → no keys, ready, `stale_reason`. `install.py --repo` prevents the three trust dialogs (not in worktrees made later).
 
 ## Waiting
 
@@ -78,8 +78,6 @@ Orphaned terminals: before any repeated dispatch run `orca terminal show --termi
 - Path B terminal (created by `spawn`): `python3 <skill>/scripts/orca_dev.py close <h>` — exit 0 when the receipt has `ptyKilled: true` or the handle is gone from `orca terminal list --worktree current --json`; exit 1 = not confirmed (do not repeat; SKILL.md rule 9).
 - Path A terminal: `orca orchestration worker-release --dispatch <id> --json`; `retained` in the answer → `orca_dev.py close <h>`.
 - Start/resume cleanup: `orca orchestration worker-list --run <orca_run> --json` without a state filter (Path B rows are `retained`) → close every terminal whose Task is settled (`succeeded`/`failed`) with no live Dispatch; plus `orca terminal list --worktree current --json` rows titled `<slug>/…` with no live Dispatch. What never to touch: SKILL.md rule 9.
-
-If Orca/Codex/agy change CLI flags, edit this file and `scripts/orca_dev.py` together; `install.py` prints the versions.
 
 ## Windows
 
