@@ -63,6 +63,14 @@ def screen(*lines, source="screen"):
     return (0, {"ok": True, "result": {"terminal": {"tail": list(lines), "source": source}}})
 
 
+# agy 1.5.20 after its trust dialog was dismissed (macOS, 2026-12-01): a one-off banner over a ready composer.
+AGY_READY = ("…/n6v-data", "❯ agy --model gemini-4-hydrogen-high --dangerously-skip-permissions",
+             "Antigravity CLI 1.5.20", "Gemini 4 Hydrogen (High)", "┃ Gemini 4 Carbon now available!",
+             "┃ esc to dismiss", "────", "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)", "────",
+             "? for shortcuts                       auto · Gemini 4 Hydrogen · high")
+STALE_TRUST = (1, {"ok": True, "result": {"wait": {"satisfied": False, "blockedReason": "agent-trust-workspace"}}})
+
+
 class Clock:
     def __init__(self):
         self.now = 0.0
@@ -218,8 +226,18 @@ class ClassifyTests(unittest.TestCase):
         self.assertEqual(orca_dev.classify("agy", ["Do you trust this folder?"], True, 1)["modal"], "agy-trust-folder")
         self.assertEqual(orca_dev.classify("codex", ["Folder access", "Trust this folder?", "› 1. Trust and continue", "  2. Quit"], True, 1)["modal"], "codex-trust-folder")
         self.assertEqual(orca_dev.classify("codex", [""], True, 1, "codex-trust-workspace")["modal"], "codex-trust-folder")
-        self.assertEqual(orca_dev.classify("codex", ["Ask Codex to do anything"], True, 1, "agent-trust-workspace")["modal"],
-                         "codex-trust-folder")
+
+    def test_known_reason_on_a_ready_screen_is_stale(self):
+        # Orca reads blockedReason in the last lines of the output stream, which keep a dialog agy has redrawn away.
+        self.assertEqual(orca_dev.classify("agy", list(AGY_READY), True, 30, "agent-trust-workspace"), {"state": "ready", "modal": None})
+        self.assertEqual(orca_dev.classify("codex", ["Ask Codex to do anything"], True, 1, "agent-trust-workspace")["state"], "ready")
+        # The reason still decides where the screen cannot contradict it: dialog text, no ready marker, a stream read.
+        self.assertEqual(orca_dev.classify("agy", list(AGY_READY) + ["Do you trust this folder?"], True, 30,
+                                           "agent-trust-workspace")["modal"], "agy-trust-folder")
+        self.assertEqual(orca_dev.classify("agy", ["Loading"], True, 30, "agent-trust-workspace")["modal"], "agy-trust-folder")
+        self.assertEqual(orca_dev.classify("agy", list(AGY_READY), False, 30, "agent-trust-workspace")["modal"], "agy-trust-folder")
+        # A reason no known dialog of this agent explains is never stale.
+        self.assertEqual(orca_dev.classify("agy", list(AGY_READY), True, 30, "agent-update-prompt")["state"], "blocked")
 
     def test_login_screens(self):
         self.assertEqual(orca_dev.classify("codex", ["Sign in with ChatGPT"], True, 1)["state"], "needs_login")
@@ -239,7 +257,7 @@ class ReadyTests(unittest.TestCase):
         clock = Clock()
         fake = FakeOrca({("terminal", "read"): [screen("❯ No, exit", "  Yes, I trust this folder"), screen("Claude Code")]})
         code, out, err = call(orca_dev.cmd_ready, ["term_1", "claude", "30"], run=fake, clock=clock, sleep=clock.sleep)
-        self.assertEqual((code, json.loads(out)), (0, {"dismissed": ["claude-trust-folder"]}))
+        self.assertEqual((code, json.loads(out)), (0, {"dismissed": ["claude-trust-folder"], "stale_reason": None}))
         self.assertEqual(fake.called("terminal", "send"), [
             ["terminal", "send", "--terminal", "term_1", "--text", "\x1b[B", "--json"],
             ["terminal", "send", "--terminal", "term_1", "--enter", "--json"],
@@ -252,7 +270,7 @@ class ReadyTests(unittest.TestCase):
         fake = FakeOrca({("terminal", "read"): [trust, screen("Antigravity CLI", "> ")],
                          ("terminal", "wait"): [blocked, (0, {"ok": True, "result": {"wait": {"satisfied": True}}})]})
         code, out, err = call(orca_dev.cmd_ready, ["term_1", "agy", "60"], run=fake, clock=clock, sleep=clock.sleep)
-        self.assertEqual((code, json.loads(out)), (0, {"dismissed": ["agy-trust-folder"]}), err)
+        self.assertEqual((code, json.loads(out)), (0, {"dismissed": ["agy-trust-folder"], "stale_reason": None}), err)
         self.assertEqual(len(fake.called("terminal", "send")), 1)
         names = [(c[1], c[c.index("--timeout-ms") + 1] if "--timeout-ms" in c else None) for c in fake.calls]
         self.assertEqual(names, [("read", None), ("send", None), ("wait", str(orca_dev.SETTLE_MS)), ("read", None), ("wait", "60000")])
@@ -267,11 +285,52 @@ class ReadyTests(unittest.TestCase):
         settles = [c for c in fake.called("terminal", "wait") if str(orca_dev.SETTLE_MS) in c]
         self.assertEqual(len(settles), orca_dev.DISMISS_LIMIT)
 
+    def test_stale_reason_on_a_ready_screen_sends_no_keys(self):
+        clock = Clock()
+        fake = FakeOrca({("terminal", "read"): [screen(*AGY_READY)], ("terminal", "wait"): [STALE_TRUST]})
+        code, out, err = call(orca_dev.cmd_ready, ["term_1", "agy", "180"], run=fake, clock=clock, sleep=clock.sleep)
+        self.assertEqual((code, json.loads(out)), (0, {"dismissed": [], "stale_reason": "agent-trust-workspace"}), err)
+        self.assertEqual(fake.called("terminal", "send"), [])
+        self.assertEqual(len(fake.called("terminal", "wait")), 1)
+
+    def test_shell_prompt_back_on_two_reads_exits_4(self):
+        for lines in (("~/w", "❯ kimi --auto -m k", "zsh: command not found: kimi", "~/w", "❯"),
+                      ("error: unknown option '--no-such-flag-xyz'", "PS D:\\Projects\\orca-strigov>")):  # live, pwsh 7
+            with self.subTest(lines=lines):
+                clock = Clock()
+                fake = FakeOrca({("terminal", "read"): [screen(*lines)]})
+                code, out, err = call(orca_dev.cmd_ready, ["term_1", "kimi", "90"], run=fake, clock=clock, sleep=clock.sleep)
+                self.assertEqual(code, 4)
+                self.assertIn(lines[0], err)
+                self.assertEqual(len(fake.called("terminal", "read")), 2)
+                self.assertLess(clock.now, 10)
+
+    def test_prompt_on_one_read_only_does_not_count(self):
+        clock = Clock()
+        fake = FakeOrca({("terminal", "read"): [screen("PS D:\\w>"), screen("Loading"), screen("Welcome to Kimi Code!")]})
+        code, out, err = call(orca_dev.cmd_ready, ["term_1", "kimi", "90"], run=fake, clock=clock, sleep=clock.sleep)
+        self.assertEqual(code, 0, err)
+
+    def test_shell_back(self):
+        zcode = "zcode --mode yolo"
+        for lines, command in ((["…/n6v-data", "❯ zcode --mode yolo", "Error: Cannot find package 'x'", "", "…/n6v-data", "❯", ""], zcode),
+                               (["$ env TMPDIR=/t claude --model opus", "env: claude: No such file or directory", "$"],
+                                "env TMPDIR=/t claude --model opus"),
+                               (["zcode : The term 'zcode' is not recognized", "PS D:\\w>"], zcode),
+                               (["'zcode' is not recognized as a command", "D:\\w>"], zcode)):
+            self.assertTrue(orca_dev.shell_back(lines, command), lines)
+        for lines in (["…/n6v-data", "❯ zcode --mode yolo"],                       # still starting
+                      ["zcode --mode yolo", "Error: x", "❯"],                       # typed ahead of the prompt: no prompt known
+                      ["❯ zcode --mode yolo", "Loading", "❯ Type a prompt"],        # the agent's own input line
+                      ["PS D:\\w> zcode --mode yolo"],                              # typed, not started yet
+                      ["…/n6v-data", "❯"]):                                         # the command not typed yet
+            self.assertFalse(orca_dev.shell_back(lines, zcode), lines)
+
     def test_ready_after_busy_with_final_idle_wait(self):
         clock = Clock()
         fake = FakeOrca({("terminal", "read"): [screen("Ask Codex", "Starting MCP servers (1/9)"), screen("Ask Codex")]})
         code, out, err = call(orca_dev.cmd_ready, ["term_1", "codex", "30"], run=fake, clock=clock, sleep=clock.sleep)
-        self.assertEqual((code, json.loads(out)), (0, {"dismissed": []}))
+        self.assertEqual((code, json.loads(out)), (0, {"dismissed": [], "stale_reason": None}))
         self.assertIn("60000", fake.called("terminal", "wait")[-1])
 
     def test_timeout_exit_1_prints_last_lines(self):
@@ -365,8 +424,8 @@ class SpawnTests(unittest.TestCase):
         code, out = spawn(fake)
         self.assertEqual(code, 0)
         self.assertEqual(out, {"stage": "done", "handle": "term_9", "task_id": "task_1", "dispatch_id": "ctx_7",
-                               "request_id": RID, "dismissed": ["codex-update-prompt"], "enter_resent": False,
-                               "agent": "codex", "screen": None, "error": None})
+                               "request_id": RID, "dismissed": ["codex-update-prompt"], "stale_reason": None,
+                               "enter_resent": False, "agent": "codex", "screen": None, "error": None})
         create = fake.called("terminal", "create")[0]
         self.assertEqual(create[create.index("--title") + 1], "demo/review-quality-F1")
         self.assertEqual(create[create.index("--worktree") + 1], "active")
@@ -620,6 +679,16 @@ class SpawnTests(unittest.TestCase):
         self.assertNotIn("--effort", command[command.index("--command") + 1])
         self.assertEqual((orca_dev.AGENTS["agy"]["timeout"], orca_dev.AGENTS["codex"]["timeout"], orca_dev.AGENTS["claude"]["timeout"]), (180, 120, 90))
 
+    def test_agy_trust_dismissed_once_then_stale_reason_is_ignored(self):
+        # Fresh worktree, 2026-12-01: every tui-idle wait keeps reporting the dismissed trust dialog (was: 3 Enters, exit 5).
+        trust = screen(*AGY_READY[:3], "Do you trust this folder?", "> Yes, I trust this folder")
+        fake = FakeOrca({("terminal", "create"): [CREATED], ("terminal", "wait"): [STALE_TRUST],
+                         ("terminal", "read"): [trust, screen(*AGY_READY)], ("orchestration", "dispatch"): [DISPATCHED]})
+        code, out = spawn(fake, ["--agent", "agy", "--model", "gemini-4-hydrogen-high", "--title", "t", "--task", "task_1"])
+        self.assertEqual((code, out["stage"], out["dismissed"], out["stale_reason"]),
+                         (0, "done", ["agy-trust-folder"], "agent-trust-workspace"))
+        self.assertEqual(fake.called("terminal", "send"), [["terminal", "send", "--terminal", "term_9", "--enter", "--json"]])
+
 
 class NewAgentSpawnTests(unittest.TestCase):
     KIMI = ["--agent", "kimi", "--model", "kimi-code/kimi-for-coding", "--title", "t", "--task", "task_1"]
@@ -658,6 +727,23 @@ class NewAgentSpawnTests(unittest.TestCase):
         self.assertEqual(code, 5)
         self.assertIn("did not start on GLM-5.3-Flash", out["error"])
         self.assertIn("GLM-5.3 account", out["screen"])
+        self.assertEqual(fake.called("orchestration", "dispatch"), [])
+
+    def test_agent_that_exits_at_start_exits_3_without_waiting_out_the_timeout(self):
+        # Broken ZCode install (macOS, 2026-12-01): the shell prompt came back at once, spawn waited 90 s for exit 1.
+        crashed = screen("…/n6v-data main", "❯ zcode --mode yolo",
+                         "Error: Cannot find package '@mbears/opentui-core' imported from",
+                         "/Users/u/src/zcode/apps/zcode-cli/packages/tui/dist/index.js", "", "…/n6v-data main", "❯", "")
+        fake = FakeOrca({("terminal", "create"): [CREATED],
+                         ("terminal", "read"): [screen("…/n6v-data main", "❯ zcode --mode yolo"), crashed]})
+        clock = Clock()
+        code, out, err = call(orca_dev.cmd_spawn, self.ZCODE, run=fake, clock=clock, sleep=clock.sleep,
+                              windows=False, new_request_id=lambda: RID)
+        out = json.loads(out)
+        self.assertEqual((code, out["stage"], out["handle"]), (3, "ready", "term_9"))
+        self.assertIn("exited", out["error"])
+        self.assertIn("Cannot find package", out["screen"])
+        self.assertLess(clock.now, 10)
         self.assertEqual(fake.called("orchestration", "dispatch"), [])
 
     def test_dispatch_refused_as_not_detected_is_repeated_once_with_the_same_request(self):
@@ -1265,7 +1351,7 @@ class LaunchDocTests(unittest.TestCase):
                         "orca terminal show", "orphaned", "worker-release", "retained", "ptyKilled",
                         'check --wait --types "worker_done,escalation,question" --timeout-ms 900000',
                         "/effort high", "Path A", "Path B", "--env KEY=VALUE", "whole unread batch", "agentIdentity",
-                        "selector_not_found", "enter_resent"):
+                        "selector_not_found", "enter_resent", "stale_reason", "shell prompt"):
             self.assertIn(snippet, self.text, snippet)
         self.assertNotIn("check --ack", self.text)
         for code in range(7):

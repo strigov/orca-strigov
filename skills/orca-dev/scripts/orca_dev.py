@@ -43,6 +43,7 @@ NOT_DETECTED = "no recognized agent detected"
 DETECT_RETRY_S = 8.0
 TURN_S = 6.0
 SCREEN_TAIL = 15
+WINDOWS_PROMPT = re.compile(r"(PS )?[A-Za-z]:\\[^>]*>")
 
 # Readiness markers, busy markers, login screens and timeouts per agent (launch.md "Agent start").
 # login_warn: a line with the login text and this word is a warning, not a login screen.
@@ -257,22 +258,31 @@ def view(lines: List[str], is_screen: bool, n: int) -> str:
 
 def classify(agent: str, lines: List[str], is_screen: bool, elapsed: float,
              blocked_reason: Optional[str] = None) -> Dict[str, Optional[str]]:
-    """Pure readiness verdict: state in ready|busy|modal|needs_login|blocked|waiting, modal id or None."""
+    """Pure readiness verdict: state in ready|busy|modal|needs_login|blocked|waiting, modal id or None.
+
+    Orca finds blocked_reason in the last lines of the output stream, which still hold a dialog that a TUI has
+    redrawn away (agy, 2026-12-01). A rendered screen with the ready marker and none of that dialog's text
+    contradicts a known reason: it is stale and ignored. A reason no known dialog explains always counts."""
     cfg = AGENTS.get(agent)
     text25 = view(lines, is_screen, 25)
     text20 = view(lines, is_screen, 20)
     lower25 = text25.lower()
     warn = cfg.get("login_warn") if cfg else None
+    marker = cfg["marker"] if cfg else agent
     if cfg and cfg["login"] and any(cfg["login"] in x and not (warn and warn in x) for x in text25.splitlines()):
         return {"state": "needs_login" if elapsed >= cfg["login_after"] else "busy", "modal": None}
-    for row in MODALS:
-        if row["agent"] != agent:
-            continue
-        if any(m in lower25 for m in row["screen"]) or (blocked_reason is not None and blocked_reason in row["reasons"]):
+    rows = [row for row in MODALS if row["agent"] == agent]
+    for row in rows:
+        if any(m in lower25 for m in row["screen"]):
+            return {"state": "modal", "modal": row["id"]}
+    for row in rows:
+        if blocked_reason in row["reasons"]:
+            if is_screen and marker in text25:
+                blocked_reason = None
+                break
             return {"state": "modal", "modal": row["id"]}
     if blocked_reason:
         return {"state": "blocked", "modal": None}
-    marker = cfg["marker"] if cfg else agent
     busy = bool(cfg and cfg["busy"] and cfg["busy"] in text20)
     if marker in text25 and not busy:
         return {"state": "ready", "modal": None}
@@ -317,20 +327,42 @@ def tail_text(lines: List[str]) -> str:
     return "\n".join(lines[-SCREEN_TAIL:])
 
 
-def wait_ready(run: Runner, handle: str, agent: str, timeout_s: float, blocked_reason: Optional[str] = None,
-               clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep) -> dict:
-    """Poll until the agent TUI is ready. Returns {"code", "dismissed", "screen", "error"}.
+def shell_back(lines: List[str], command: str) -> bool:
+    """True when the shell prompt is back after the agent's command: the agent exited.
 
-    code: 0 ready; 1 timeout; 3 five failed reads in a row; 5 unknown or undismissable modal; 6 login screen."""
+    `terminal create --command` runs the command in the host's shell, which stays when the agent dies at start
+    (broken ZCode install, 2026-12-01). POSIX: the command is typed after the prompt, so the prompt is the text in
+    front of it on that line ("❯", "$") and is back when it stands alone on the last line. Windows: Orca runs the
+    command before the first prompt (pwsh 7, 2026-12-01), so a default PowerShell or cmd prompt on the last line."""
+    rows = [line.strip() for line in lines if line.strip()]
+    if rows and WINDOWS_PROMPT.fullmatch(rows[-1]):
+        return True
+    word = re.compile(r"(?<![^\s>])%s(?!\S)" % re.escape(command.split(" ", 1)[0]))
+    for i, row in enumerate(rows):
+        found = word.search(row)
+        prompt = row[:found.start()].strip() if found else ""
+        if prompt:
+            return i + 1 < len(rows) and rows[-1] == prompt
+    return False
+
+
+def wait_ready(run: Runner, handle: str, agent: str, timeout_s: float, blocked_reason: Optional[str] = None,
+               clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
+               command: Optional[str] = None) -> dict:
+    """Poll until the agent TUI is ready. Returns {"code", "dismissed", "stale_reason", "screen", "error"}.
+
+    code: 0 ready; 1 timeout; 3 five failed reads in a row; 4 the agent exited (shell_back on two reads in a row,
+    so a prompt drawn before the command runs does not count); 5 unknown or undismissable modal; 6 login screen."""
     start = clock()
     dismissed: List[str] = []
     attempts: Dict[str, int] = {}
     lines: List[str] = []
     fails = 0
     error = ""
+    was_back = False
 
-    def result(code, err=None):
-        return {"code": code, "dismissed": dismissed, "screen": tail_text(lines), "error": err}
+    def result(code, err=None, stale=None):
+        return {"code": code, "dismissed": dismissed, "stale_reason": stale, "screen": tail_text(lines), "error": err}
 
     while True:
         sent = False
@@ -342,9 +374,16 @@ def wait_ready(run: Runner, handle: str, agent: str, timeout_s: float, blocked_r
         else:
             fails = 0
             lines = new_lines
-            verdict = classify(agent, lines, is_screen, clock() - start, blocked_reason)
-            blocked_reason = None
+            reason, blocked_reason = blocked_reason, None
+            verdict = classify(agent, lines, is_screen, clock() - start, reason)
             state = verdict["state"]
+            if state == "ready" and reason:
+                # The screen contradicted the reason of a tui-idle wait (see classify): no keys, no further wait.
+                return result(0, stale=reason)
+            back = state == "waiting" and is_screen and bool(command) and shell_back(lines, command)
+            if back and was_back:
+                return result(4, "%s exited before it was ready: the shell prompt is back" % agent)
+            was_back = back
             if state == "ready":
                 final_ms, final_s = IDLE_WAITS[(AGENTS.get(agent) or {}).get("idle", True)][1]
                 data = run(["terminal", "wait", "--terminal", handle, "--for", "tui-idle", "--timeout-ms", final_ms, "--json"], final_s)[1]
@@ -393,9 +432,10 @@ def cmd_ready(argv: List[str], run: Runner = run_orca, clock: Callable[[], float
     if not timeout.isdigit():
         print("ready: timeout-s must be a non-negative integer, got %r" % timeout, file=sys.stderr)
         return 2
-    outcome = wait_ready(run, argv[0], argv[1], float(timeout), clock=clock, sleep=sleep)
+    outcome = wait_ready(run, argv[0], argv[1], float(timeout), clock=clock, sleep=sleep,
+                         command=argv[1] if argv[1] in AGENTS else None)
     if outcome["code"] == 0:
-        print(json.dumps({"dismissed": outcome["dismissed"]}, ensure_ascii=False))
+        print(json.dumps({"dismissed": outcome["dismissed"], "stale_reason": outcome["stale_reason"]}, ensure_ascii=False))
     else:
         print("ready: " + str(outcome["error"]), file=sys.stderr)
         if outcome["screen"]:
@@ -491,7 +531,7 @@ def cmd_spawn(argv: List[str], run: Runner = run_orca, clock: Callable[[], float
               sleep: Callable[[float], None] = time.sleep, windows: bool = os.name == "nt",
               new_request_id: Callable[[], str] = lambda: str(uuid.uuid4())) -> int:
     out = {"stage": None, "handle": None, "task_id": None, "dispatch_id": None, "request_id": None,
-           "dismissed": [], "enter_resent": False, "agent": None, "screen": None, "error": None}
+           "dismissed": [], "stale_reason": None, "enter_resent": False, "agent": None, "screen": None, "error": None}
 
     def emit(code: int) -> int:
         print(json.dumps(out, ensure_ascii=False))
@@ -538,11 +578,14 @@ def cmd_spawn(argv: List[str], run: Runner = run_orca, clock: Callable[[], float
     reason = dig(data, "result", "wait", "blockedReason")
     reason = reason if isinstance(reason, str) and reason else None
     for recheck in (True, False):
-        outcome = wait_ready(run, handle, args.agent, AGENTS[args.agent]["timeout"], reason, clock=clock, sleep=sleep)
+        outcome = wait_ready(run, handle, args.agent, AGENTS[args.agent]["timeout"], reason, clock=clock, sleep=sleep,
+                             command=command)
         out["dismissed"] += [m for m in outcome["dismissed"] if m not in out["dismissed"]]
+        out["stale_reason"] = out["stale_reason"] or outcome["stale_reason"]
         if outcome["code"] != 0:
             out["screen"], out["error"] = outcome["screen"], outcome["error"]
-            return emit({1: 1, 3: 1, 5: 5, 6: 6}[outcome["code"]])
+            # An agent that exited at start is unavailable at once (exit 3); its screen holds the reason.
+            return emit({1: 1, 3: 1, 4: 3, 5: 5, 6: 6}[outcome["code"]])
         # A dialog can follow the ready marker: watch the screen for the agent's `late` window before dispatch.
         settled = clock() + AGENTS[args.agent]["late"]
         wait_identity(run, handle, clock, sleep)
