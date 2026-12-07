@@ -65,9 +65,11 @@ def screen(*lines, source="screen"):
 
 # agy 1.5.20 after its trust dialog was dismissed (macOS, 2026-12-01): a one-off banner over a ready composer.
 AGY_READY = ("…/n6v-data", "❯ agy --model gemini-4-hydrogen-high --dangerously-skip-permissions",
-             "Antigravity CLI 1.5.20", "Gemini 4 Hydrogen (High)", "┃ Gemini 4 Carbon now available!",
-             "┃ esc to dismiss", "────", "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)", "────",
+             "Antigravity CLI 1.5.20", "Gemini 4 Hydrogen (High)", "────",
+             "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)", "────",
              "? for shortcuts                       auto · Gemini 4 Hydrogen · high")
+# The same screen with an announcement card (live, 2026-12-01): the ready marker stays, a brief does not send.
+AGY_CARD = AGY_READY[:4] + ("┃ Gemini 4 Carbon now available!", "┃ esc to dismiss") + AGY_READY[4:]
 STALE_TRUST = (1, {"ok": True, "result": {"wait": {"satisfied": False, "blockedReason": "agent-trust-workspace"}}})
 
 
@@ -239,6 +241,10 @@ class ClassifyTests(unittest.TestCase):
         # A reason no known dialog of this agent explains is never stale.
         self.assertEqual(orca_dev.classify("agy", list(AGY_READY), True, 30, "agent-update-prompt")["state"], "blocked")
 
+    def test_agy_announcement_card_is_a_modal(self):
+        self.assertEqual(orca_dev.classify("agy", list(AGY_CARD), True, 30), {"state": "modal", "modal": "agy-announcement"})
+        self.assertEqual(orca_dev.classify("agy", list(AGY_CARD), True, 30, "agent-trust-workspace")["modal"], "agy-announcement")
+
     def test_login_screens(self):
         self.assertEqual(orca_dev.classify("codex", ["Sign in with ChatGPT"], True, 1)["state"], "needs_login")
         self.assertEqual(orca_dev.classify("claude", ["Claude Code", "Please run /login"], True, 1)["state"], "needs_login")
@@ -284,6 +290,13 @@ class ReadyTests(unittest.TestCase):
         self.assertEqual(len(fake.called("terminal", "send")), orca_dev.DISMISS_LIMIT)
         settles = [c for c in fake.called("terminal", "wait") if str(orca_dev.SETTLE_MS) in c]
         self.assertEqual(len(settles), orca_dev.DISMISS_LIMIT)
+
+    def test_agy_announcement_card_is_dismissed_with_esc(self):
+        clock = Clock()
+        fake = FakeOrca({("terminal", "read"): [screen(*AGY_CARD), screen(*AGY_READY)]})
+        code, out, err = call(orca_dev.cmd_ready, ["term_1", "agy", "180"], run=fake, clock=clock, sleep=clock.sleep)
+        self.assertEqual((code, json.loads(out)), (0, {"dismissed": ["agy-announcement"], "stale_reason": None}), err)
+        self.assertEqual(fake.called("terminal", "send"), [["terminal", "send", "--terminal", "term_1", "--text", "\x1b", "--json"]])
 
     def test_stale_reason_on_a_ready_screen_sends_no_keys(self):
         clock = Clock()
@@ -405,7 +418,7 @@ class SpawnTests(unittest.TestCase):
                          "agy --model gemini-4-hydrogen-high --dangerously-skip-permissions")
         self.assertEqual(" ".join(orca_dev.build_argv("codex", "<model>", "<lvl>")),
                          "codex --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust -m <model> "
-                         "-c model_reasoning_effort=<lvl> -c features.multi_agent=false")
+                         "-c model_reasoning_effort=<lvl> -c features.multi_agent=false -c check_for_update_on_startup=false")
         self.assertEqual(" ".join(orca_dev.build_argv("claude", "<opus|sonnet>", "<lvl>")),
                          "claude --dangerously-skip-permissions --model <opus|sonnet> --effort <lvl>")
         self.assertEqual(" ".join(orca_dev.build_argv("kimi", "<model>", None)), "kimi --auto -m <model>")
