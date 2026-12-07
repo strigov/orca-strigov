@@ -15,14 +15,14 @@ Argv built by `spawn` (source of truth; edit together with `AGENTS`/`build_argv`
 | agent | argv |
 |---|---|
 | Antigravity | `agy --model gemini-4-hydrogen-high --dangerously-skip-permissions` (no `--effort`: the level is in the id) |
-| Codex | `codex --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust -m <model> -c model_reasoning_effort=<lvl> -c features.multi_agent=false` (codex-cli 0.163.0) |
+| Codex | `codex --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust -m <model> -c model_reasoning_effort=<lvl> -c features.multi_agent=false -c check_for_update_on_startup=false` (0.174.0) |
 | Claude | `claude --dangerously-skip-permissions --model <opus|sonnet> --effort <lvl>` |
 | Kimi | `kimi --auto -m <model>` (no `--effort`: the level is in its `config.toml`; Kimi Code 2.7.2) |
 | ZCode | `zcode --mode yolo` (no model flag, no `--effort`: both come from its provider config; ZCode CLI 0.17.1) |
 
 `--command` is built for the host OS (`shlex.join` on POSIX, `subprocess.list2cmdline` on Windows); never type it yourself.
 
-`--env KEY=VALUE` (repeatable; POSIX only, Windows → exit 2) prefixes the argv with `env KEY=VALUE …` for this worker only, e.g. build paths: `--env TMPDIR=<dir> --env CARGO_HOME=<dir>`. No secrets: the command stays visible in the terminal. No proxy variables: the network goes through the system VPN; a DNS or network error on a worker's screen → tell the user.
+`--env KEY=VALUE` (repeatable; POSIX only, Windows → exit 2) prefixes the argv with `env KEY=VALUE …` for this worker only, e.g. `--env TMPDIR=<dir> --env CARGO_HOME=<dir>`. No secrets: the command stays visible in the terminal. No proxy variables: the network goes through the system VPN; a DNS or network error on a worker's screen → tell the user.
 
 `spawn` prints one JSON line `{stage, handle, task_id, dispatch_id, request_id, dismissed, stale_reason, enter_resent, agent, screen, error}`:
 
@@ -50,7 +50,7 @@ Path A (`orca orchestration worker-start --task <id> --worktree current --termin
 | kimi | `Welcome to Kimi Code` | — | `/login` (not observed) | 90 s | `kimi`, then `/login` |
 | zcode | `Type a prompt` | — | none observed | 90 s | an API key in its provider config |
 
-ZCode never reports `tui-idle`, so its two waits are 5 s and 2 s and the marker decides; a dispatch refused with `no recognized agent detected` is repeated once after 8 s (any agent). It starts on the model of its own provider config (`ZCODE_PERSONAL_PROVIDER_CONFIG_FILE`, an API-key provider: OAuth expires within an hour); `spawn` requires `--model` in the status line (`GLM-5.3-Flash zai-api | max`). Set that variable in the user's environment or the `zcode` launcher, never as a command prefix (Orca then sees no agent). Give ZCode a file of its own: it rewrites the file on a model change (2026-11-24).
+ZCode never reports `tui-idle`, so its two waits are 5 s and 2 s and the marker decides; a dispatch refused with `no recognized agent detected` is repeated once after 8 s (any agent). It starts on the model of its own provider config (`ZCODE_PERSONAL_PROVIDER_CONFIG_FILE`, an API-key provider: OAuth lasts under 1 h); `spawn` requires `--model` in the status line (`GLM-5.3-Flash zai-api | max`). Set that variable in the user's environment or the `zcode` launcher, never as a command prefix (Orca sees no agent). Give ZCode a file of its own: it rewrites it on a model change (2026-11-24).
 
 Known modals (`spawn` dismisses them with `orca terminal send` and lists them in `dismissed`; keys pinned against real screens):
 
@@ -61,9 +61,10 @@ Known modals (`spawn` dismisses them with `orca terminal send` and lists them in
 | `codex-trust-folder` | codex | "trust this folder?" / `agent-trust-workspace`, `codex-trust-workspace` | Enter (Trust and continue; 0.163.0) |
 | `claude-trust-folder` | claude | "trust this folder" / `agent-trust-workspace`, `codex-trust-workspace` | Down (`\x1b[B`), then Enter (Yes; the default No exits; 2.1.301/2.1.302) |
 | `agy-trust-folder` | agy | "trust this folder" / `agent-trust-workspace`, `codex-trust-workspace` | Enter (yes) |
+| `agy-announcement` | agy | "┃ esc to dismiss" (news card) / — | Esc (`\x1b`) |
 | `kimi-trust-folder` | kimi | "Trust this folder?" / `agent-trust-workspace`, `codex-trust-workspace` | Enter (Trust and continue; 2.7.2 Windows) |
 
-Any other `blockedReason`, a refused `terminal send`, or a modal still on screen after 3 dismissals (each followed by a `tui-idle` wait of up to 10 s) → exit 5. A known `blockedReason` is stale when the rendered screen shows the ready marker and none of that dialog's text (Orca reads it in the stream tail, which keeps a dialog the TUI redrew away; agy, 2026-12-01) → no keys, ready, `stale_reason`. `install.py --repo` prevents the three trust dialogs (not in worktrees made later).
+Any other `blockedReason`, a refused `terminal send`, or a modal still on screen after 3 dismissals (each then a `tui-idle` wait ≤ 10 s) → exit 5. A known `blockedReason` is stale when the rendered screen shows the ready marker and none of that dialog's text (Orca reads the stream tail, which keeps a redrawn-away dialog; agy, 2026-12-01) → no keys, ready, `stale_reason`. `install.py --repo` prevents the three trust dialogs (not in worktrees made later).
 
 ## Waiting
 

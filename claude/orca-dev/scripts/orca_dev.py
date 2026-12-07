@@ -84,6 +84,10 @@ MODALS = [
      "reasons": ["agent-trust-workspace", "codex-trust-workspace"], "keys": [{"text": "\x1b[B"}, {"enter": True}]},
     {"id": "agy-trust-folder", "agent": "agy", "screen": ["trust this folder"],
      "reasons": ["agent-trust-workspace", "codex-trust-workspace"], "keys": [{"enter": True}]},
+    # agy 1.5.x announcement card above the prompt ("┃ Gemini 4 Carbon now available!" / "┃ esc to dismiss"); the
+    # ready marker stays on screen, and an injected brief did not send (2026-12-07). Esc on an empty prompt dismisses
+    # the card for good and shows the next one. No blockedReason.
+    {"id": "agy-announcement", "agent": "agy", "screen": ["┃ esc to dismiss"], "reasons": [], "keys": [{"text": "\x1b"}]},
     {"id": "kimi-trust-folder", "agent": "kimi", "screen": ["trust this folder?"],
      "reasons": ["agent-trust-workspace", "codex-trust-workspace"], "keys": [{"enter": True}]},
 ]
@@ -451,7 +455,8 @@ def build_argv(agent: str, model: str, effort: Optional[str]) -> List[str]:
         return ["agy", "--model", model, "--dangerously-skip-permissions"]
     if agent == "codex":
         return ["codex", "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust",
-                "-m", model, "-c", "model_reasoning_effort=%s" % effort, "-c", "features.multi_agent=false"]
+                "-m", model, "-c", "model_reasoning_effort=%s" % effort, "-c", "features.multi_agent=false",
+                "-c", "check_for_update_on_startup=false"]
     if agent == "claude":
         return ["claude", "--dangerously-skip-permissions", "--model", model, "--effort", str(effort)]
     if agent == "kimi":
