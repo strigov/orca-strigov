@@ -63,6 +63,14 @@ def screen(*lines, source="screen"):
     return (0, {"ok": True, "result": {"terminal": {"tail": list(lines), "source": source}}})
 
 
+# Kimi Code 2.9.0 (macOS, 2026-12-07): the ready marker stays in the transcript header; the composer is `│ >`.
+KIMI_READY = (" │  ▐█▛█▛█▌  Welcome to Kimi Code!", "   No session yet — one will be created on your first message.",
+              " ╭──────────────", " │ >")
+# First start of 2.9.0 with tui_mode = "regular" (2026-12-06): a picker replaces the composer, the marker stays.
+KIMI_PICKER = KIMI_READY[:2] + (" ─────────────", "  Fullscreen mode is here", "  ↑↓ navigate · Enter select · Esc cancel",
+                                "   ❯ Switch to fullscreen", "     Keep regular mode ← current")
+
+
 # agy 1.5.20 after its trust dialog was dismissed (macOS, 2026-12-01): a one-off banner over a ready composer.
 AGY_READY = ("…/n6v-data", "❯ agy --model gemini-4-hydrogen-high --dangerously-skip-permissions",
              "Antigravity CLI 1.5.20", "Gemini 4 Hydrogen (High)", "────",
@@ -320,7 +328,7 @@ class ReadyTests(unittest.TestCase):
 
     def test_prompt_on_one_read_only_does_not_count(self):
         clock = Clock()
-        fake = FakeOrca({("terminal", "read"): [screen("PS D:\\w>"), screen("Loading"), screen("Welcome to Kimi Code!")]})
+        fake = FakeOrca({("terminal", "read"): [screen("PS D:\\w>"), screen("Loading"), screen(*KIMI_READY)]})
         code, out, err = call(orca_dev.cmd_ready, ["term_1", "kimi", "90"], run=fake, clock=clock, sleep=clock.sleep)
         self.assertEqual(code, 0, err)
 
@@ -710,7 +718,7 @@ class NewAgentSpawnTests(unittest.TestCase):
     def test_kimi_dismisses_trust_and_takes_no_effort(self):
         fake = FakeOrca({("terminal", "create"): [CREATED],
                          ("terminal", "read"): [screen("Trust this folder?", "> Trust and continue"),
-                                                screen("Welcome to Kimi Code!", "Model:     K2.8 Preview")],
+                                                screen(*KIMI_READY)],
                          ("orchestration", "dispatch"): [DISPATCHED]})
         code, out = spawn(fake, self.KIMI, windows=True)
         self.assertEqual((code, out["stage"], out["dismissed"]), (0, "done", ["kimi-trust-folder"]))
@@ -719,6 +727,47 @@ class NewAgentSpawnTests(unittest.TestCase):
         code, out = spawn(FakeOrca(), self.KIMI + ["--effort", "max"])
         self.assertEqual(code, 2)
         self.assertIn("kimi takes no --effort", out["error"])
+
+    def test_kimi_fullscreen_picker_gets_esc_before_dispatch(self):
+        fake = FakeOrca({("terminal", "create"): [CREATED], ("terminal", "read"): [screen(*KIMI_PICKER), screen(*KIMI_READY)],
+                         ("orchestration", "dispatch"): [DISPATCHED]})
+        code, out = spawn(fake, self.KIMI)
+        self.assertEqual((code, out["stage"], out["dismissed"]), (0, "done", ["kimi-fullscreen-prompt"]))
+        self.assertEqual(fake.called("terminal", "send"), [["terminal", "send", "--terminal", "term_9", "--text", "\x1b", "--json"]])
+        names = [tuple(c[:2]) for c in fake.calls]
+        self.assertLess(names.index(("terminal", "send")), names.index(("orchestration", "dispatch")))
+
+    def test_kimi_marker_without_composer_exits_5_and_types_nothing(self):
+        unknown = KIMI_READY[:2] + ("  Something new is here", "   ❯ Do the thing")
+        for name, screens in (("at start", [screen(*unknown)]), ("after the marker", [screen(*KIMI_READY)] * 2 + [screen(*unknown)])):
+            with self.subTest(name):
+                fake = FakeOrca({("terminal", "create"): [CREATED], ("terminal", "read"): screens,
+                                 ("orchestration", "dispatch"): [DISPATCHED]})
+                code, out = spawn(fake, self.KIMI)
+                self.assertEqual(code, 5)
+                self.assertIn("Something new is here", out["screen"])
+                self.assertEqual(fake.called("terminal", "send"), [])
+                self.assertEqual(fake.called("orchestration", "dispatch"), [])
+
+    def test_unobserved_dispatch_checks_the_screen_for_the_brief(self):
+        unobserved = (0, {"ok": True, "result": {"dispatch": {"id": "ctx_7", "task_id": "task_1"}, "injected": True,
+                                                  "prompt": {"stages": ["input_accepted"], "observation": "unsupported"}}})
+        lost = screen(*KIMI_READY[:2], "   TUI mode set to fullscreen.", *KIMI_READY[2:])
+        for name, screens, want in (("preamble", [screen(*KIMI_READY), screen("❯ You are working inside Orca, a …")], 0),
+                                    ("turn started", [screen("⠋ Working for 7s")], 0),
+                                    ("lost", [lost], 7)):
+            with self.subTest(name):
+                fake = FakeOrca({("terminal", "create"): [CREATED], ("terminal", "read"): [screen(*KIMI_READY)],
+                                 ("orchestration", "dispatch"): [unobserved]})
+                code, out = spawn(after_dispatch(fake, *screens), self.KIMI)
+                self.assertEqual((code, out["dispatch_id"]), (want, "ctx_7"))
+                if want:
+                    self.assertEqual(out["stage"], "delivery")
+                    self.assertIn("TUI mode set to fullscreen.", out["screen"])
+                    reads = [c for c in fake.calls[fake.calls.index(fake.called("orchestration", "dispatch")[0]):]
+                             if tuple(c[:2]) == ("terminal", "read")]
+                    self.assertEqual(len(reads), int(orca_dev.DELIVERY_S / orca_dev.POLL_S) + 1)
+                self.assertEqual(fake.called("terminal", "send"), [])
 
     def test_zcode_checks_the_model_on_screen_and_uses_short_idle_waits(self):
         fake = FakeOrca({("terminal", "create"): [CREATED],

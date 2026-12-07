@@ -42,7 +42,14 @@ IDENTITY_S = 15.0
 NOT_DETECTED = "no recognized agent detected"
 DETECT_RETRY_S = 8.0
 TURN_S = 6.0
+# Orca's dispatch preamble opens every injected brief. Where Orca cannot observe the agent's prompt (receipt
+# `prompt.observation: unsupported`, Kimi 2.9.0) it reports only `input_accepted`, so spawn reads the screen: the
+# preamble must show up in the transcript within DELIVERY_S (0.5 s on a healthy Kimi, 2026-12-07). In Kimi's regular
+# mode a long brief pushes the preamble above the screen, so the agent's `started` texts (a turn began) count too.
+DELIVERY_TEXT = "You are working inside Orca"
+DELIVERY_S = 20.0
 SCREEN_TAIL = 15
+INPUT_S = 10.0
 WINDOWS_PROMPT = re.compile(r"(PS )?[A-Za-z]:\\[^>]*>")
 
 # Readiness markers, busy markers, login screens and timeouts per agent (launch.md "Agent start").
@@ -57,8 +64,12 @@ AGENTS = {
     "claude": {"marker": "Claude Code", "busy": None, "login": "/login", "login_after": 0, "timeout": 90,
                "late": 0, "turn": None, "login_warn": "expires"},
     # Kimi Code CLI 2.7.2 (Windows smoke 2026-11-21 and 2026-11-23); its login screen was not observed.
+    # input: the composer row. Kimi 2.9.0 keeps the ready marker on screen while a startup picker replaces the
+    # composer ("Fullscreen mode is here", 2026-12-06): marker without input for INPUT_S -> unknown modal (exit 5).
+    # late: the picker is mounted after session assembly, just after the marker.
     "kimi": {"marker": "Welcome to Kimi Code", "busy": None, "login": "/login", "login_after": 0, "timeout": 90,
-             "late": 0, "turn": None},
+             "late": 3, "turn": None, "input": "│ >",
+             "started": ["Working for", "Worked for", "Thought for", "Retrying ("]},
     # ZCode CLI 0.17.1 (Windows smoke 2026-11-23). idle False: its TUI never reports tui-idle, so the waits are short.
     # model_on_screen: there is no model flag; --model is only checked against the status line. No login screen seen.
     "zcode": {"marker": "Type a prompt", "busy": None, "login": None, "login_after": 0, "timeout": 90,
@@ -90,6 +101,11 @@ MODALS = [
     {"id": "agy-announcement", "agent": "agy", "screen": ["┃ esc to dismiss"], "reasons": [], "keys": [{"text": "\x1b"}]},
     {"id": "kimi-trust-folder", "agent": "kimi", "screen": ["trust this folder?"],
      "reasons": ["agent-trust-workspace", "codex-trust-workspace"], "keys": [{"enter": True}]},
+    # Kimi 2.9.0, first start after the update with tui_mode = "regular": a picker replaces the composer, the
+    # cursor on "Switch to fullscreen". An injected brief is lost: the paste is ignored, its Enter picks Switch
+    # and rewrites tui.toml (2026-12-06). Esc = dismiss: keeps the mode, the picker never comes back. No blockedReason.
+    {"id": "kimi-fullscreen-prompt", "agent": "kimi", "screen": ["fullscreen mode is here"], "reasons": [],
+     "keys": [{"text": "\x1b"}]},
 ]
 MODAL_BY_ID = {row["id"]: row for row in MODALS}
 
@@ -289,6 +305,9 @@ def classify(agent: str, lines: List[str], is_screen: bool, elapsed: float,
         return {"state": "blocked", "modal": None}
     busy = bool(cfg and cfg["busy"] and cfg["busy"] in text20)
     if marker in text25 and not busy:
+        if cfg and cfg.get("input") and cfg["input"] not in text25:
+            # Something replaced the composer: never type into it (exit 5 with the screen once INPUT_S passed).
+            return {"state": "blocked" if elapsed >= INPUT_S else "waiting", "modal": None}
         return {"state": "ready", "modal": None}
     return {"state": "busy" if busy else "waiting", "modal": None}
 
@@ -501,11 +520,12 @@ def wait_identity(run: Runner, handle: str, clock: Callable[[], float] = time.mo
 
 def late_dialog(run: Runner, handle: str, agent: str, until: float, clock: Callable[[], float] = time.monotonic,
                 sleep: Callable[[float], None] = time.sleep) -> bool:
-    """True when a known dialog or a login screen shows up after the ready marker: one screen read, then one every
-    POLL_S until `until` (Codex draws its trust dialog about 8 s after `Ask Codex`, issue #5.3)."""
+    """True when a known dialog, a login screen or (Kimi) a marker without its composer shows up after the ready
+    marker: one screen read, then one every POLL_S until `until` (Codex draws its trust dialog about 8 s after
+    `Ask Codex`, issue #5.3). The caller then runs `ready` again, which dismisses it or exits 5."""
     while True:
         ok, lines, is_screen, _ = read_screen(run, handle)
-        if ok and classify(agent, lines, is_screen, float(AGENTS[agent]["timeout"]))["state"] in ("modal", "needs_login"):
+        if ok and classify(agent, lines, is_screen, float(AGENTS[agent]["timeout"]))["state"] in ("modal", "needs_login", "blocked"):
             return True
         if clock() >= until:
             return False
@@ -530,6 +550,25 @@ def resend_enter(run: Runner, handle: str, agent: str, clock: Callable[[], float
             return False
         if clock() - start >= TURN_S:
             return send_keys(run, handle, [{"enter": True}])
+
+
+def delivered(run: Runner, handle: str, agent: str, clock: Callable[[], float] = time.monotonic,
+              sleep: Callable[[float], None] = time.sleep) -> Tuple[bool, List[str]]:
+    """(True, lines) once DELIVERY_TEXT or one of the agent's `started` texts is on the screen;
+    (False, last lines) after DELIVERY_S."""
+    marks = [DELIVERY_TEXT] + list(AGENTS[agent].get("started") or [])
+    start = clock()
+    lines: List[str] = []
+    while True:
+        ok, new_lines, is_screen, _ = read_screen(run, handle)
+        if ok:
+            lines = new_lines
+            text = "\n".join(lines)
+            if any(m in text for m in marks):
+                return True, lines
+        if clock() - start >= DELIVERY_S:
+            return False, lines
+        sleep(POLL_S)
 
 
 def cmd_spawn(argv: List[str], run: Runner = run_orca, clock: Callable[[], float] = time.monotonic,
@@ -621,6 +660,13 @@ def cmd_spawn(argv: List[str], run: Runner = run_orca, clock: Callable[[], float
         return emit(4)
     out["dispatch_id"], out["stage"] = dispatch_id, "done"
     out["enter_resent"] = resend_enter(run, handle, args.agent, clock, sleep)
+    if dig(data, "result", "prompt", "observation") == "unsupported":
+        seen, lines = delivered(run, handle, args.agent, clock, sleep)
+        if not seen:
+            out["stage"], out["screen"] = "delivery", tail_text(lines)
+            out["error"] = ("Orca accepted the input but the brief is not on %s after %ds: a dialog may have taken "
+                            "the keys" % (handle, int(DELIVERY_S)))
+            return emit(7)
     return emit(0)
 
 
