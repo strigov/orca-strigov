@@ -1,5 +1,7 @@
 # orca-dev v2 («orca-dev-lite»): спека дизайна
 
+> История. С версии 3 действует [новый дизайн](2026-12-28-orca-dev-v3-design.md).
+
 Дата: 2026-10-14. Репозиторий: `/Users/strigov/Documents/Claude/Projects/projects-code/orca-strigov`. Версия плагина после реализации: 2.0.0.
 
 ## Почему

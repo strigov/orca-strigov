@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="478" viewBox="0 0 1280 478" role="img" aria-labelledby="title desc">
   <title id="title">orca-strigov — From a clear spec to reviewed code.</title>
-  <desc id="desc">One task. A coordinated team. Every phase reviewed. Specify → Build → Verify → Review → Commit. Opus → Astra.</desc>
+  <desc id="desc">One task. A coordinated team. Every phase reviewed. Specify → Build → Verify → Review → Commit. Astra.</desc>
   <defs>
     <linearGradient id="background" x1="0" y1="0" x2="1" y2="1">
       <stop stop-color="#0b1722"/><stop offset="1" stop-color="#102b31"/>
@@ -50,7 +50,7 @@
     <rect width="216" height="86" rx="14" fill="#123d38" stroke="#65dfbd"/>
     <text x="18" y="26" fill="#85f1ce" font-size="12" letter-spacing="2">04</text>
     <text x="18" y="61" fill="#f3f6f2" font-size="23" font-weight="600">Review</text>
-    <text x="67" y="26" fill="#85f1ce" font-size="12">Opus → Astra</text>
+    <text x="67" y="26" fill="#85f1ce" font-size="12">Astra</text>
   </g><path d="M986 387h10m-4-4 4 4-4 4" fill="none" stroke="#6f8e99" stroke-width="1.5"/><g transform="translate(1000,344)">
     <rect width="216" height="86" rx="14" fill="#12252d" stroke="#2a414b"/>
     <text x="18" y="26" fill="#a1b5be" font-size="12" letter-spacing="2">05</text>

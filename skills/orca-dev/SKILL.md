@@ -1,164 +1,122 @@
 ---
 name: orca-dev
-description: Coordinate spec-driven development through supervised Orca workers (spec, plan, TDD phases, double review, commits). Only on an explicit $orca-dev or /orca-dev; never inside a dispatched Orca worker.
+description: Build a feature or fix through supervised Orca workers - spec, plan, phases with tests, one independent review, commits. Only on an explicit $orca-dev or /orca-dev; never inside a dispatched Orca worker.
+disable-model-invocation: true
 ---
 
 # orca-dev: coordinator
 
-Invoking `$orca-dev` (Codex) or `/orca-dev` (Claude Code) is the user's explicit request to coordinate supervised Orca workers for the task that follows. A dispatched worker ignores this skill.
+`$orca-dev` (Codex) or `/orca-dev` (Claude Code) is the user's explicit request to coordinate Orca workers on the task that follows. Workers write and review; you choose the route, run the checks, commit and talk to the user in Russian. A dispatched worker ignores this skill and follows its brief.
 
-## Native guide and three overrides
+**Proportion comes first.** The solution, the tests and the process stay no bigger than the task. When in doubt, take the simpler one.
 
-First in every session run `orca skills get orchestration` and follow it (references: `orca skills get orchestration --reference references/<file>.md`). It owns Runs, Tasks, Dispatches, messages and worker duties. This skill overrides three things:
+## Roles
 
-1. `roles.md` is the user's model choice: take every model and effort from it.
-2. Every fresh worker starts on Path B (`orca_dev.py spawn`: custom argv + `dispatch --inject`), which the native guide allows in `references/low-level-topology.md`; `launch.md` explains why.
-3. This invocation is the explicit request to coordinate.
+The user's choice of models; do not swap one on your own.
 
-Never write `worker_done` or `ask` commands into briefs: workers get them from the native preamble.
+| role | `--agent` | `--model` | `--effort` |
+|---|---|---|---|
+| author of the spec and the plan | `claude` | `claude-opus-5-6` | `xhigh` |
+| check of the spec, check of the plan | `codex` | `gpt-6.3-astra` | `xhigh` |
+| implementer, quick path | `dsh` | `deepseek-flash` | omit |
+| implementer, phase of a plan | `claude` | `claude-opus-5-6` | `medium` |
+| escalation | `claude` | `claude-opus-5-6` | `xhigh` (quick path: `medium`) |
+| review | `codex` | `gpt-6.3-astra` | `high` |
+| final review, two readers | `codex` and `claude` | `gpt-6.3-astra` and `claude-opus-5-6` | `xhigh` |
 
-## Files and helper
+A model is unavailable only on evidence: a failed start, a quota or login message. `dsh` unavailable → the quick path starts on Opus `medium`, one line to the user. Any other role → one question «<роль>: <модель> недоступна (<причина>). Подождать / заменить на <Opus или Astra> на этот раз / стоп?».
 
-`<skill>` = this skill's folder (the one with `SKILL.md` and `scripts/`). `roles.md`: models, spawn arguments, fallbacks. `launch.md`: spawn exit codes, waiting, unknown dispatch, orphaned terminals, closing, Windows. `prompts/`: 11 briefs.
+## Workers
 
-Helper: `python3 <skill>/scripts/orca_dev.py <subcommand>` (Windows: `py -3 <skill>\scripts\orca_dev.py <subcommand>`).
+Read `orca skills get orchestration` once per session; it owns Runs, Tasks and messages. Your own chat needs full access: workers inherit it. An unknown flag below means Orca older than 1.4.324: ask the user to update it.
 
-- `orca_dev.py brief <name> KEY=VALUE ... [--set-file KEY=PATH ...] --title <slug>/<role>-<phase> --run <orca_run>` prints the `task_id`. Exit 1: bad or unfilled token, no Task (rule 3); 2: usage or unknown KEY; 3: Orca refused.
-- `orca_dev.py spawn ... --task <task_id>` starts one fresh worker (arguments: `roles.md`; exit codes: `launch.md`).
-- `orca_dev.py close <h>` closes a Path B terminal and confirms it.
+Start a worker:
 
-| brief | used for | tokens |
-|---|---|---|
-| `spec-writer` | Step 2, Opus | REPO, SPEC, TASK |
-| `spec-revise` | author's terminal | FINDINGS, SPEC |
-| `spec-review` | Astra | PREVIOUS, REPO, SPEC, TASK |
-| `plan-writer` | Step 3, Opus | PLAN, REPO, SPEC |
-| `plan-revise` | author's terminal | FINDINGS, PLAN |
-| `plan-review` | Astra | PLAN, PREVIOUS, REPO, SPEC |
-| `implementer` | quick path, phase, escalation, replacement | CONTEXT, REPO, TASK, VERIFY |
-| `fix-round` | implementer's terminal | FINDINGS, VERIFY |
-| `review-spec` | Opus: criteria, simplicity | CRITERIA, DIFF, PREVIOUS, REPO |
-| `review-quality` | Sol: code quality; Step 7: Astra | DIFF, PREVIOUS, REPO, TASK |
-| `final-review` | Step 7, Opus | DIFF, PLAN, REPO, SPEC |
+`orca orchestration worker-start --environment local --worktree current --task-title "<slug>/<role>" --agent <agent> --model <model> --effort <effort> --spec-file <file> --json`
 
-Values: REPO = absolute repo root. SPEC, PLAN = absolute paths. TASK = the task text with the user's answers (quick path, spec), or the phase id, title and body copied from the plan. VERIFY = commands, one per line. CONTEXT = `—`, or: the last report + open findings (escalation); «предыдущая попытка не завершилась; текущее состояние дерева — в `git status`» (replacement); «часть работы уже в дереве, см. `git diff`» (resume with kept edits). FINDINGS = the open findings or the red command output. PREVIOUS = `—` before the first review, else the last review round's findings and the author's `fixed` / `not fixed` lines. CRITERIA = phase id, title, the `covers` criteria quoted from the spec and `verify` (quick path: the task text). DIFF = the git commands that show the change: `git diff` and `git status --porcelain` for uncommitted work, `git diff <base-sha>..HEAD` for merges. Multi-line values: `--set-file KEY=PATH` with the file in the OS temp dir (`$TMPDIR`, `/tmp`; Windows `%TEMP%`), never in the repo.
+Send more work to the same worker, also after Orca has closed it; it keeps its context, model and effort:
 
-## Pipeline
+`orca orchestration send --to dispatch:<id> --subject "<slug>/<what>" --body-file <file> --json`
 
-### Step 0. Start
+`<file>` is a brief you write in TMP (see Cleaning). The worker reads its instructions itself:
 
-1. `orca skills get orchestration`, then `orca status --json`. Runtime not `ready` → one question «запусти Orca и ответь «ок» / стоп».
-2. New task: `orca orchestration run-create --objective "<slug or task>" --json`, keep the id as `orca_run`. Resume: `orca orchestration run-use --id <orca_run> --json`, then "State and resume".
-3. Close the settled terminals of the Run (rule 9).
-4. New task and a dirty tree → one question «закоммитить как есть / отложить (`git stash`) / стоп».
-5. Once per session: `python3 <skill>/scripts/install.py` (read-only) prints `old copy:` lines (the old plugin cache, stale skill copies). Those paths plus a `.superpowers/` folder in the repo → one question with the list «удалить старые копии? y / n»; delete only on `y`, only the listed paths.
-
-### Step 1. Triage
-
-Quick path when all hold: at most 2 code files by your estimate; no schema, migration, security or public API change. Merging already accepted branches is quick path too. Otherwise the full path. Tell the user the choice in one line with the first dispatch.
-
-Quick path: `implementer` (TASK = the task, VERIFY = project tests/lint you choose) → `worker_done` → you run `git diff` and VERIFY → review Opus (`review-spec`, CRITERIA = the task text) → review Sol (`review-quality`) → commit (`git add -A`, then `git commit -m "<type>(<slug>): <summary>"`) → close the terminals → final message. Fixes and caps as in Steps 4 and 5. No spec, no plan, no new files in `docs/`.
-
-Merge of accepted branches (you do it): `git rev-parse HEAD`, keep the printed SHA as `<base-sha>`; `git merge --no-ff <ref>` per branch in order. Conflict → `git merge --abort` for that branch, and its merge goes to an implementer as a quick-path task (TASK says to commit the merge). After all merges: project checks, review Opus → Sol with DIFF = `git diff <base-sha>..HEAD` and `git log --oneline <base-sha>..HEAD`. `blocking` → implementer fixes, review again, the fix is an extra commit. Clean without fixes → no extra commits; the final message lists the merge commits.
-
-### Step 2. Spec (full path)
-
-Ask only what the spec cannot be written without: one question per message, usually 1 to 3. Then `spec-writer` → Opus `xhigh` writes `docs/specs/<YYYY-MM-DD>-<slug>.md` (criteria `AC1...` as КОГДА/ТОГДА). `spec-review` → Astra `xhigh`; `blocking` → `spec-revise` to the same Opus terminal at `high` (`launch.md`: `/effort high` once before the first revision); cap 3 review rounds. Clean review → send the user the path and the criteria and wait for «ок». This is the only mandatory stop. Edits from the user → `spec-revise` + one review round.
-
-### Step 3. Plan
-
-`plan-writer` → Opus `xhigh` writes `docs/plans/<slug>.md`:
-
-```yaml
----
-spec: docs/specs/2026-10-14-<slug>.md
-orca_run: run_xxxxxxxxxxxx      # coordinator
-status: active                  # active | done (coordinator)
-phases:
-  - id: F1
-    title: Storage
-    risk: none                  # none | risky: security, data, migrations, concurrency
-    area: backend               # backend | frontend
-    hard: false                 # true: implementer Opus from the start
-    implementer: gemini         # gemini | glm | kimi | luna | opus | sonnet (coordinator)
-    covers: [AC1, AC2]
-    verify:
-      - pytest tests/test_storage.py -q
-    status: pending             # pending | done (coordinator)
----
+```
+Read <absolute path of this skill>/prompts/implement.md and follow it.
+REPO: /absolute/path
+TASK: phase F2 of docs/plans/<slug>.md; spec docs/specs/<file>.md, criteria AC3, AC4
+VERIFY: pytest tests/test_export.py
+TMP: <the whole line clean.py printed, in every brief>
 ```
 
-Body: one `## F<n>: <title>` per phase. Every spec criterion is covered; a phase without `covers` is invalid. `plan-review` → Astra `xhigh`, cap 4 rounds; `plan-revise` → the same Opus at `high`. Clean review → write `orca_run`, then `git add -A` and `git commit -m "docs: spec + plan for <slug>"`, a short summary to the user (number of phases, titles) and Step 4 for F1 without waiting. If the user asked to see the plan first, wait for «ок».
+Each prompt lists its inputs; `tests.md` is for all, you included.
 
-### Step 4. Phase F<n>
+- After a start or a `send`, end your turn: Orca wakes you with the report. No polling.
+- Keep the newest dispatch id of every worker: each `send` returns a new one.
+- `question` → answer from the task and the spec, otherwise ask the user, then `orca orchestration reply --id <msg> --body '<answer>'`.
+- `escalation` (the worker stopped without a report) → do what the message says. Needs a person → ask the user. Otherwise one `send` «finish the brief and report»; stopped again → `orca orchestration worker-stop --dispatch <id>` (two workers never edit one tree) and one replacement of the same role. Then ask the user.
+- A report seems lost → `orca orchestration inbox --terminal run:<run id> --limit 50`.
 
-Implementer from `roles.md` (`hard: true` → Opus `medium`; `area: frontend` → Opus `high`, ≤2 files Sonnet; else Gemini). Write `implementer:` into the phase (uncommitted until the phase commit). Brief `implementer`: TASK = phase id, title and body, the spec and plan paths, `covers`; VERIFY = the phase `verify`; CONTEXT `—`. After `worker_done`: `git diff --stat`, then each `verify` command, one at a time. Red, or errors in the report → `fix-round` in the implementer's terminal. Technical fixes and review fixes share one round counter.
+## Route
 
-### Step 5. Phase review: always Opus, then Sol
+Dirty tree at the start → one question «закоммитить как есть / отложить в stash / стоп».
 
-1. `review-spec` → Opus `medium` (`high` when `risk: risky` or on the last round of the implementer's budget). CRITERIA as above; DIFF = `git diff` and `git status --porcelain`.
-2. Then `review-quality` → Sol `high` (`xhigh` when `risk: risky`).
+**Quick path**: one change, about 5 files and 300 lines with tests at most, and nothing about migrations, access rights, money or a public API; the user has not asked to see a spec or plan. You write the brief: the user's words, who uses it, 1 to 5 criteria, what is out of scope, 1 to 3 `verify` commands. The reviewer gets the same text. Implementer → the loop → commit → `finish`.
 
-Verdict = the `worker_done` subject: `PASS`, or `FINDINGS` with `blocking`/`minor` lines. `blocking` → `fix-round`, then the review restarts at Opus. Only `minor` = PASS; their ids go into the commit message.
+**Merging accepted branches**: `start`, `git merge --no-ff` yourself, all of them, then the full suite once, `finish`. A conflict goes to a worker; you read its resolution in `git diff` before `git add`, no review.
 
-Triage before `fix-round`: a `blocking` label is a claim. Check the trigger of every `Q` `blocking` line against the code. Downgrade it to `minor` only when the code does not permit the steps, or the trigger needs a rare precondition (two actors at once, an environment failure, an unsupported platform, a case the spec's `## Использование` excludes), and it neither loses or corrupts data, nor exposes another user's data or a secret, nor makes an unapproved irreversible change. In doubt it stays `blocking`; `R` lines are never downgraded. A downgrade costs no fix round: its id joins the unfixed minors of the commit message, a line `Q<n> not fixed: <reason>` goes into PREVIOUS, and the reason goes into the phase line to the user.
+**Everything else is the full path.**
 
-Fix budget of a phase, one finite sequence:
+1. **Spec.** Ask the user only what changes the result: one message, up to 3 questions, each with a default. `spec.md` → author, file `docs/specs/<YYYY-MM-DD>-<slug>.md`. `check.md` → checker. Findings go to the author once; no second check, only see that each is answered. Commit `docs(<slug>): spec`, send the user the path, the criteria and the assumptions and go on. Asked to see the spec first → show it and wait for «ок» before the commit.
+2. **Plan.** `send` `plan.md` to the same author, file `docs/plans/<slug>.md`. A new checker, one revision, as above. Commit `docs(<slug>): plan`, name the phases to the user and go on; asked to see it first → as above.
+3. **Phases** in order: `implement.md` → implementer → the loop → commit. Then the final review.
 
-1. The current implementer (Gemini or its availability fallback, Sonnet): up to 3 fix rounds.
-2. Exhausted, or `BLOCKED: complexity` → exactly one escalation: claude `opus` `medium` in a new terminal, brief `implementer` with CONTEXT = the last report + open findings, a fresh budget of 3; close the old terminal; `implementer: opus` in the plan.
-3. Opus's budget exhausted, or `BLOCKED` from Opus → cap (rule 4).
+## The loop
 
-A phase with `implementer: opus` (`hard: true`, frontend, escalated) has no escalation: 3 rounds, then the cap. Never a second escalation. The counter lives only in this session; resume gives a fresh 3.
+1. The implementer reports `DONE`. Look at `git status --porcelain` and `git diff --stat` (no logs, dumps or copies), then run each `verify` command yourself, once. Red → back to the same worker, at most twice per phase.
+2. `git add -A`, then a new reviewer reads `git diff --cached`. No review when only texts, documentation or tests changed (you read the diff), or when the plan has a single phase (the final review reads the same diff).
+3. Read the findings yourself. Strike out each one below the bar in `review.md`: rare, contrived, taste, not from this change, a stronger test for code that is right. No findings left → step 6.
+4. The rest goes to the same implementer, one fix. An item it calls `disputed` you settle once, by the code. Rerun only the commands that were red or cover the files the fix touched; red → as in step 1.
+5. `git add -N --ignore-removal .`, then `send` the same reviewer the items and the answers: `git diff` now shows the fix alone.
+6. Commit.
 
-### Step 6. Commit the phase
+**One escalation per phase**: still red after two returns, still open after step 5, or `BLOCKED: complexity`. Write `status: escalated` into the plan, start the escalation worker with the draft in the tree and the reason in CONTEXT, then go on from step 1, without steps 2 to 4 if the phase was already reviewed. Still red or open → one question «<F2>: не закрыто: <список>. Принять как есть / изменить задачу / стоп?». No other rounds: a resume or the final review does not reopen the budget.
 
-Set the phase `status: done`, then two separate commands: `git add -A` and `git commit -m "<type>(<slug>): F<n> <title>"` (one line, no `$`, backticks or line breaks; unfixed minors: `; not fixed: R2 Q1`). Close the implementer's and reviewers' terminals (rule 9). `git status --porcelain` must be empty. One line to the user, then the next phase. Autocommit switched off by the user → «F<n> готова к коммиту» and wait.
+`BLOCKED: requirements` → one question to the user. The answer, like any edit the user sends later, you write into the spec and `send` to the worker it concerns, no new check. If it changes the phases, the author revises the plan first; a `done` phase is not reopened, it gets a new one.
 
-### Step 7. Final review
+A command that fails for the environment (disk, port, shared database) is not a finding: repair that and rerun it. Passed on a second try without a change → flaky: name it in the report, fix it if this task wrote it.
 
-Two reviewers per round, cap 2 rounds; DIFF = `git diff <sha>..HEAD`, where `<sha>` is the `docs: spec + plan for <slug>` commit. First `review-quality` → Astra `high` (TASK = the spec path), triage as in Step 5. Then `final-review` → Opus `high`. Result: table criterion → closed / not closed (why). Not closed → add phase `F<n+1>: final fixes` to the plan (`covers` = the open criteria, `verify` = the commands of the affected phases, `risk` = the highest of theirs; the body also lists the open `Q` and `I` `blocking` lines) and run it through Steps 4 to 6; then the second final review. Still open after round 2 → cap. All criteria closed but `I<n>` or `Q<n>` `blocking` lines → one question with those lines and options. Finish only on `PASS`: plan `status: done`, `git add -A`, `git commit -m "docs(<slug>): plan done"`, final report: commits, `verify` results, the criteria table, what is left.
+Commit (autocommit off → wait for the user's word): set the phase to `status: done`, `git add -A`, `git commit -m "<type>(<slug>): F<n> <title>"`, then `phase` (Cleaning).
 
-## Coordinator rules
+## Final review
 
-1. You write no code. Allowed writes: `orca_run`, `status`, `implementer` and the `final fixes` phase in the plan; git `add`, `commit`, `merge`, `merge --abort`, `rev-parse`, `status`, `diff`, `log` (`stash` only in Step 0); `--set-file` files in the OS temp dir. One process per command: no `$(...)`, `&&`, heredoc or pipes; check the exit code (`$?`; PowerShell `$LASTEXITCODE`) before the next command; paste values from output (SHA, handle, task_id) literally. A dirty tree = `git status --porcelain` lines other than `docs/plans/<slug>.md`.
-2. The report is the `worker_done` text; verify it yourself with `git diff` and the `verify` commands. No receipts, ledgers, hashes, `.superpowers/sdd/` or brief files: `orca_dev.py brief` creates the Task. A follow-up into a live terminal: `orca orchestration dispatch --task <id> --to <h> --inject --json`.
-3. A brief with an unfilled token never goes out: `brief` exit 1 → fix the values, run it again.
-4. Caps: spec review 3, plan review 4, final review 2, phase fixes as in Step 5. Reached → one message «<этап>: исчерпан лимит раундов. Открытые замечания: <список>. Варианты: принять как есть / ещё раунд / стоп». «ещё раунд» = exactly one more round with the same worker, then the same question.
-5. Message the user only on a state change: triage chosen; a spec question; spec ready for «ок»; plan approved; phase committed; fallback or escalation; cap; a BLOCKED question; final report. While waiting for a worker: silence, no status lines on a timer.
-6. Triage before any dispatch.
-7. Autocommit after a clean review; the tree is clean before the next phase. The user can switch autocommit off in the task.
-8. One Run per plan (quick path: per task). Resume: `run-use --id <orca_run>` from the frontmatter. `check` serves only the Run of the last `run-create`/`run-use` in this session: before `brief` or `check` for another Run, `run-use` it (else `consumer_fenced`).
-9. Terminals: remember every handle you create; title `<slug>/<role>-<phase>`. Close right after accepting the result: reviewer after its accepted report; implementer after the phase commit or its replacement; spec/plan author after approval. Commands and the start/resume cleanup of settled terminals: `launch.md` "Closing". Never touch other Runs, your own terminal, unprefixed or user terminals. A failed close is not repeated: one line in the final report «терминал <h> не закрылся».
+1. Both readers at once: `review.md` with `FINAL: yes` and DIFF = `git diff <sha of the first plan commit>..HEAD`.
+2. Join the two lists and strike out as in step 3 of the loop. The rest goes to one new implementer (Opus `medium`), then each reader accepts its own items. The same single escalation, then the question.
+3. Run the plan's `final` list once. Red → rerun only what failed; red again → the implementer fixes it and you rerun that and what the fix touches. Still red → the same single escalation, then the question.
+4. Plan `status: done`, commit `docs(<slug>): done` (with the fixes, if any), `finish`. Report: each criterion and what proves it, the assumptions, the checks with their test counts, the workers' `later` lines.
 
-## Failures
+## Cleaning
 
-- Unavailable worker (definition in `roles.md`) → its fallback, one line to the user; where the fallback is a question → the unavailability question «повторить позже / заменить на <модель> только на этот раунд / стоп».
-- `spawn` 1 → `close`, one more `spawn`; a second 1 in a row → unavailable. `spawn` 3 → unavailable at once; with `handle` set (the agent exited at start) `close` it, and the reason in the switch line is the error line from `screen`. `spawn` 4 → not unavailability: keep the terminal and the model; `request-show`, `dispatch-show` and at most one retry with the same `--retry-request` id (`launch.md` "Unknown dispatch"); a new writer only after its proven exit or the user's answer. `spawn` 7 (brief not on the agent's screen after dispatch) → `close`, one more `spawn` with the same `--task`; a second 7 → one question with the `screen` fragment; not unavailability, not a fix round.
-- `spawn` 5 or 6 → `close`, no retry of the same model; alternative or question per the `roles.md` exit 5/6 rule. The switch line: 5: «<агент> упёрся в неизвестный диалог: <фрагмент экрана>; работаю на <альтернатива>»; 6: «<агент> разлогинен, работаю на <альтернатива>; чтобы вернуть — залогинься: <команда>». The unavailability question adds the screen fragment or the login command (`launch.md`). Neither counts as a fix round.
-- `escalation`: Orca saw the worker stop without `worker_done`; the message has its last output. By `payload.stopReason`: `finished` → quota, rate limit or auth in that output → unavailable; else one `orca orchestration send --to dispatch:<id> --subject "report" --body "<what is missing>; finish the brief, then worker_done" --json`, a second `finished` on that Dispatch → replace. `needs-input` (a prompt only a person can answer; `send` does not reach it) → one question «<роль> ждёт ответа в своём терминале: <фрагмент>. Ответь там и напиши «ок» / заменить / стоп». `lost` or `exited` → replace; skip it for a terminal you closed yourself. Replace = close the old terminal, same role, same brief, replacement CONTEXT.
-- Silence: Orca escalates a stopped worker itself, so keep calling `check --wait` (15 min per call). After 4 empty waits in a row: `orca orchestration worker-read --dispatch <id> --source auto --json`; still working → wait on; else one question «ждать дальше / остановить и заменить / стоп».
-- `BLOCKED: complexity` → the one escalation to Opus (already Opus → cap). `BLOCKED: requirements` → one question with options; an answer that changes the spec → `spec-revise` + Astra review (cap 3), then the same phase with the same implementer (counter not reset). Plain `BLOCKED` without signs of unavailability → one question with the reason and options to continue; the next step only after the answer.
-- `worker_done --outcome failed` with subject `DONE`, `PASS` or `FINDINGS`: the subject decides; any other `failed` without signs of unavailability → BLOCKED.
-- After an Orca restart (`check --wait` fails with `outcome_unknown`; not a worker failure): `orca status --json` until `ready` (about a minute), then "State and resume"; `orphaned: true` means "do not send there", not "the process exited".
+Every stage (plan, quick task, merge) begins and ends with this script, run in its worktree (Windows: `py -3`):
 
-## State and resume
+`python3 <absolute path of this skill>/scripts/clean.py start|phase|finish`
 
-No state machine: the plan frontmatter (`orca_run`, plan and phase `status`, `implementer`) and git history. When the user names a plan or slug:
+- `start`, with the dependencies installed, before the first brief or merge, notes what is there and prints the line with TMP, the only place for briefs, logs and copies, your own checks included.
+- `phase`, after a phase commit or a resume, empties TMP and prints the line again.
+- `finish`, after the last commit or «стоп»: remove by name the containers and databases the checks started (plan: `clean`), then this. It deletes TMP and new build output and looks again. A red `finish` is a red test: do what it says and repeat. The report names what it deleted and left.
+- Delete nothing else: no `git clean`, no `prune`. A build the user asked for is made after `finish`.
+- A merged branch with its own worktree, clean and without agents: one question (path, size, ignored files such as `.env`), then `orca worktree rm --worktree path:<path> --delete-branch`, never `--force`.
 
-1. `orca orchestration run-use --id <orca_run> --json`; close the settled terminals (rule 9).
-2. All phases `done`, plan `active` → Step 7.
-3. The first `pending` phase is F<n>. `worker-list --run <orca_run> --json` shows a non-settled Dispatch titled `<slug>/...-F<n>` → a live writer: wait with `check --wait` by the silence rules; a new implementer only after its proven exit.
-4. Clean tree and `git log --oneline -30` has a commit starting with `<type>(<slug>): F<n> ` → set `done`, `git add -A`, `git commit -m "docs(<slug>): F<n> done"`, back to 2. Dirty tree → 5 first.
-5. Dirty tree → the phase files: `git diff --name-only` without `docs/plans/<slug>.md`, plus untracked files from `git status --porcelain` named in the plan, the brief or the last report. One question with the list: «продолжить F<n> с текущими правками / откатить эти файлы: <список> / стоп». Rollback = `git checkout -- <tracked>` and deleting the listed untracked files; never `git clean -fd` or stash.
-6. Otherwise F<n> from Step 4: the implementer from `implementer` (empty → `roles.md`), a fresh budget of 3; `implementer: opus` → no escalation. After «продолжить» CONTEXT = «часть работы уже в дереве, см. `git diff`».
+## Limits
 
-The quick path is not resumable: start it again (dirty tree → the Step 0 question).
+- You write no code. You may edit the plan's `status` and the spec, and run git.
+- Message the user only about the route, a ready spec, plan or phase, an escalation, a question, the final report.
+- Leave other Runs, workers and terminals alone.
 
-## Messages to the user (Russian)
+## Resume
 
-- Triage: «Быстрый путь: <почему>.» or «Полный путь: спека → план → фазы.»
-- Spec: «Спека готова: <путь>. Критерии: AC1 ... ACn. Ответь «ок» или напиши правки.»
-- Plan: «План: <n> фаз — F1 <title>, ... Начинаю F1.»
-- Phase: «F<n> <title> закоммичена: <short-sha>.» With downgrades: «...; понижено до minor: Q<n> — <причина>.»
-- Fallback or escalation: «<роль>: <модель> недоступна (<причина>), работаю на <альтернатива>.» / «F<n>: эскалация на Opus (<причина>).»
+The state is git and the plan.
+
+1. `orca orchestration worker-list --full --json`: a worker of this repository that is still running → `orca orchestration run-use --id <its runId>` and end your turn.
+2. Full path: no spec commit → stage 1 with the draft that is there; no plan commit → stage 2.
+3. Dirty tree → it belongs to the first phase that is not `done`; all `done` → step 2 of the final review. Its files are staged and the review report is in `inbox` → go on from step 3 of the loop, otherwise from step 1. A worker you cannot reach is replaced by a new one of its role, with the draft or the items in the brief. Files the phase cannot explain → one question.
+4. Clean tree → the next phase; all `done` → the final review.
